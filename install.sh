@@ -23,7 +23,7 @@ mkdir -p "$UNIT_DIR"
 
 cat > "$UNIT_FILE" <<EOF
 [Unit]
-Description=Manus Sandbox VNC Keep-Alive & Auto-Wake Guard
+Description=Manus Sandbox VNC Connection Guard
 After=network-online.target
 Wants=network-online.target
 

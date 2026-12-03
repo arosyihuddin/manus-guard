@@ -48,12 +48,12 @@ export async function startManusSandbox(
   await sleep(Number(Bun.env.MANUS_SANDBOX_START_WAIT_SEC || 5) * 1000);
 }
 
-async function getManusSandboxStatus(
+export async function getManusSandboxStatus(
   tag: string,
   sessionId: string,
   sandboxHost: string,
   token: string,
-): Promise<string | null> {
+): Promise<string> {
   const url = new URL("https://api.manus.im/api/chat/getSandboxStatus");
   url.searchParams.set("sandboxUrl", `https://${sandboxHost}`);
   url.searchParams.set("sessionId", sessionId);

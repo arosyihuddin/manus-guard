@@ -5,6 +5,7 @@ export function connectVncGuard(
   tag: string,
   host: string,
   otp: string,
+  onReady?: () => void,
 ): Promise<void> {
   return new Promise((resolve) => {
     const wsUrl = `wss://${host}/vnc`;
@@ -227,6 +228,7 @@ export function connectVncGuard(
             "READY",
             `ServerInit tervalidasi: framebuffer=${width}x${height}, desktop=${JSON.stringify(desktopName || "(unnamed)")}.`,
           );
+          onReady?.();
           sendFramebufferUpdateRequest(
             false,
             "Initial FramebufferUpdateRequest",

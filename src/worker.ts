@@ -1,68 +1,175 @@
 import type { SandboxConfig } from './types';
-import { RECONNECT_DELAY } from './config';
 import { joinManusSession } from './manus/session';
-import { startManusSandbox, waitForSandboxStatus } from './manus/sandbox';
+import {
+  getManusSandboxStatus,
+  startManusSandbox,
+  waitForSandboxStatus,
+} from './manus/sandbox';
 import { requestVncOtpWithRetry } from './manus/otp';
 import { connectVncGuard } from './vnc';
-import { getErrorMessage, log, sleep } from './utils';
+import { getErrorMessage, log } from './utils';
 
-export async function runSandboxWorker(sb: SandboxConfig) {
-  const tag = sb.name || sb.sessionId.slice(0, 8);
-  const token = sb.bearerToken.trim();
+type ConnectionState =
+  | 'disabled'
+  | 'connecting'
+  | 'connected'
+  | 'disconnected'
+  | 'error';
 
-  if (!token || token.includes("PASTE_") || token.includes("ISI_TOKEN")) {
-    log(
-      tag,
-      "ERROR",
-      "Bearer token belum diatur untuk sandbox ini. Worker dilewati.",
-    );
-    return;
+interface SandboxEntry {
+  config: SandboxConfig;
+  state: ConnectionState;
+  connectedAt?: string;
+  disconnectedAt?: string;
+  lastError?: string;
+  operation?: Promise<void>;
+}
+
+export interface SandboxSnapshot {
+  name: string;
+  state: ConnectionState;
+  connectedAt?: string;
+  disconnectedAt?: string;
+  lastError?: string;
+}
+
+export class SandboxManager {
+  private readonly entries = new Map<string, SandboxEntry>();
+
+  constructor(sandboxes: SandboxConfig[]) {
+    for (const config of sandboxes) {
+      this.entries.set(config.name, {
+        config,
+        state: config.enabled === false ? 'disabled' : 'disconnected',
+      });
+    }
   }
 
-  log(tag, "START", `Worker aktif untuk sesi ${sb.sessionId}`);
+  start(): void {
+    for (const entry of this.entries.values()) {
+      if (entry.config.enabled !== false) this.connect(entry);
+    }
+  }
 
-  let consecutiveOtpFailures = 0;
+  getStatuses(): SandboxSnapshot[] {
+    return [...this.entries.values()].map((entry) => ({
+      name: entry.config.name,
+      state: entry.state,
+      ...(entry.connectedAt ? { connectedAt: entry.connectedAt } : {}),
+      ...(entry.disconnectedAt ? { disconnectedAt: entry.disconnectedAt } : {}),
+      ...(entry.lastError ? { lastError: entry.lastError } : {}),
+    }));
+  }
 
-  while (true) {
-    try {
-      log(tag, "JOIN", "Menghubungkan sesi Manus melalui chat Socket.IO...");
-      await joinManusSession(tag, sb.sessionId, token);
-      log(tag, "SANDBOX", "Meminta Manus mengaktifkan sandbox...");
-      await startManusSandbox(tag, sb.sessionId, sb.host, token);
-      await waitForSandboxStatus(tag, sb.sessionId, sb.host, token);
-      log(tag, "VNC", "Meminta akses VNC setelah aktivasi sandbox diterima...");
-      const otp = await requestVncOtpWithRetry(tag, sb.sessionId, token);
-      consecutiveOtpFailures = 0;
-      await connectVncGuard(tag, sb.host, otp);
-    } catch (err: unknown) {
-      const msg = getErrorMessage(err);
-      log(tag, "ERROR", msg);
-      if (msg.includes("AUTH_EXPIRED")) {
-        log(tag, "STOP", "Worker dihentikan karena token expired.");
-        return;
-      }
+  reconnect(name?: string): { requested: string[]; skipped: string[] } {
+    const targets = name
+      ? [this.entries.get(name)].filter(
+          (entry): entry is SandboxEntry => entry !== undefined,
+        )
+      : [...this.entries.values()];
 
-      if (
-        msg.includes("HTTP 500") ||
-        msg.includes("Sandbox connection failed")
-      ) {
-        consecutiveOtpFailures += 1;
-        const cooldownSec = Math.min(300, 30 * consecutiveOtpFailures);
-        log(
-          tag,
-          "COOLDOWN",
-          `VNC OTP masih gagal didapatkan. Menunggu ${cooldownSec} detik sebelum mencoba lagi...`,
-        );
-        await sleep(cooldownSec * 1000);
-        continue;
+    if (name && targets.length === 0) {
+      throw new Error("Sandbox '" + name + "' tidak ditemukan.");
+    }
+
+    const requested: string[] = [];
+    const skipped: string[] = [];
+
+    for (const entry of targets) {
+      const tag = entry.config.name;
+      if (entry.config.enabled === false) {
+        skipped.push(tag + ': disabled');
+      } else if (entry.operation) {
+        skipped.push(tag + ': connection attempt sedang berjalan');
+      } else if (entry.state === 'connected') {
+        skipped.push(tag + ': masih connected');
+      } else {
+        requested.push(tag);
+        this.connect(entry);
       }
     }
 
-    log(
-      tag,
-      "RETRY",
-      `Menunggu ${RECONNECT_DELAY / 1000} detik sebelum menyambung ulang...`,
+    return { requested, skipped };
+  }
+
+  private connect(entry: SandboxEntry): void {
+    if (entry.operation) return;
+
+    const operation = this.connectOnce(entry);
+    entry.operation = operation;
+    void operation.then(
+      () => {
+        if (entry.operation === operation) entry.operation = undefined;
+      },
+      () => {
+        if (entry.operation === operation) entry.operation = undefined;
+      },
     );
-    await sleep(RECONNECT_DELAY);
+  }
+
+  private async connectOnce(entry: SandboxEntry): Promise<void> {
+    const sb = entry.config;
+    const tag = sb.name;
+    const token = sb.bearerToken.trim();
+
+    if (!token || token.includes('PASTE_') || token.includes('ISI_TOKEN')) {
+      entry.state = 'error';
+      entry.lastError = 'Bearer token belum diatur.';
+      log(tag, 'ERROR', entry.lastError);
+      return;
+    }
+
+    entry.state = 'connecting';
+    entry.lastError = undefined;
+    log(tag, 'CONNECT', 'Memulai koneksi sandbox...');
+
+    try {
+      await joinManusSession(tag, sb.sessionId, token);
+
+      const sandboxStatus = await getManusSandboxStatus(
+        tag,
+        sb.sessionId,
+        sb.host,
+        token,
+      );
+
+      if (sandboxStatus !== 'running') {
+        log(
+          tag,
+          'SANDBOX',
+          'Sandbox berstatus ' + sandboxStatus + '; meminta aktivasi...',
+        );
+        await startManusSandbox(tag, sb.sessionId, sb.host, token);
+        await waitForSandboxStatus(tag, sb.sessionId, sb.host, token);
+      } else {
+        log(tag, 'SANDBOX', 'Sandbox masih running; aktivasi ulang dilewati.');
+      }
+
+      log(tag, 'VNC', 'Meminta VNC OTP...');
+      const otp = await requestVncOtpWithRetry(tag, sb.sessionId, token);
+
+      await connectVncGuard(tag, sb.host, otp, () => {
+        entry.state = 'connected';
+        entry.connectedAt = new Date().toISOString();
+        entry.disconnectedAt = undefined;
+        entry.lastError = undefined;
+        log(tag, 'STATE', 'Status sandbox: connected.');
+      });
+
+      entry.state = 'disconnected';
+      entry.disconnectedAt = new Date().toISOString();
+      log(
+        tag,
+        'STATE',
+        'Koneksi terputus. Guard tetap aktif dan menunggu perintah reconnect manual.',
+      );
+    } catch (error: unknown) {
+      entry.state = 'error';
+      entry.lastError = getErrorMessage(error);
+      log(tag, 'ERROR', entry.lastError);
+      if (entry.lastError.includes('AUTH_EXPIRED')) {
+        log(tag, 'STOP', 'Token expired. Perbarui token lalu restart Guard.');
+      }
+    }
   }
 }

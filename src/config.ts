@@ -4,7 +4,6 @@ import { getErrorMessage } from './utils';
 export const SANDBOXES_FILE =
   Bun.env.SANDBOXES_FILE || `${process.cwd()}/sandboxes.json`;
 export const KEEPALIVE_INTERVAL = Number(Bun.env.KEEPALIVE_INTERVAL_SEC || 25) * 1000;
-export const RECONNECT_DELAY = Number(Bun.env.RECONNECT_DELAY_SEC || 5) * 1000;
 export const CLIENT_ID = Bun.env.MANUS_CLIENT_ID || "nJhYSexlDN7NlxHEzNqR3k";
 export const USER_AGENT =
   Bun.env.MANUS_USER_AGENT ||
@@ -18,6 +17,7 @@ export async function loadSandboxes(): Promise<SandboxConfig[]> {
     }
 
     const sandboxes = parsed as SandboxConfig[];
+    const names = new Set<string>();
     for (const [index, sandbox] of sandboxes.entries()) {
       if (
         !sandbox ||
@@ -28,6 +28,10 @@ export async function loadSandboxes(): Promise<SandboxConfig[]> {
       ) {
         throw new Error(`Konfigurasi sandbox pada index ${index} tidak valid`);
       }
+      if (names.has(sandbox.name)) {
+        throw new Error("Nama sandbox duplikat: " + sandbox.name);
+      }
+      names.add(sandbox.name);
       if (
         typeof sandbox.bearerToken !== "string" ||
         !sandbox.bearerToken.trim()
